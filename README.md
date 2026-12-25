@@ -95,6 +95,36 @@ docker compose up -d
 
 > **Fail-safe defaults**: the sample mapping publishes only on host loopback (`127.0.0.1:1080:1080`), so the proxy is never exposed publicly. Starting without `SOCKS_USER`/`SOCKS_PASS` is refused unless you explicitly set `ALLOW_NO_AUTH=1`.
 
+### ⚡ One-Click Installer
+
+On a Linux host (VPS) with root access, run the installer from a checkout of this repository:
+
+```bash
+sudo sh install.sh
+```
+
+What it does:
+
+1. Installs Docker Engine and Docker Compose v2 when missing (official script first, distro packages / Compose plugin download as fallback).
+2. Chooses the image source: when `install.sh` sits next to `Dockerfile` and `entrypoint.sh` it builds the image locally from these sources (including the watchdog / egress-IP monitor); otherwise it pulls `ghcr.io/ccbkkb/microwarp:latest`.
+3. Writes `/opt/microwarp/docker-compose.yml` and `/opt/microwarp/.env` with `restart: always`, `NET_ADMIN` / `SYS_MODULE`, the sysctls, and the egress-IP watchdog enabled.
+4. Generates a random 20-character SOCKS5 password (user `microwarp`) unless `--user`/`--pass` or `--no-auth` is given, and publishes the proxy on `127.0.0.1:1080` by default.
+5. Starts the container and waits until the egress IP has been obtained and logged (`docker logs microwarp`).
+
+Options:
+
+| Option | Description |
+| :--- | :--- |
+| `--dir DIR` | Install directory (default `/opt/microwarp`) |
+| `--host ADDR` / `--port PORT` | Host publish address / port (default `127.0.0.1` / `1080`) |
+| `--user USER` / `--pass PASS` | Set SOCKS5 credentials explicitly |
+| `--no-auth` | Allow unauthenticated SOCKS5 (`ALLOW_NO_AUTH=1`; keep the loopback bind) |
+| `--protocol wireguard\|masque` | Tunnel protocol (default `wireguard`) |
+| `--image IMAGE` / `--pull` / `--build` | Use a custom image, force pulling the published image, or force a local build |
+| `--uninstall [--purge]` | Stop/remove the container and install directory; `--purge` also deletes the WARP identity volume |
+
+The same settings can be passed through `MICROWARP_DIR`, `MICROWARP_HOST`, `MICROWARP_PORT`, `MICROWARP_USER`, `MICROWARP_PASS`, `MICROWARP_NO_AUTH`, `MICROWARP_PROTOCOL` and `MICROWARP_IMAGE`. Re-running the installer keeps the existing credentials, port, protocol and WARP identity. After changing `/opt/microwarp/.env`, apply it with `cd /opt/microwarp && docker compose up -d`.
+
 ### ⚙️ Environment Variables
 
 | Variable | Default | Description |
@@ -121,6 +151,14 @@ docker compose up -d
 | `USQUE_DEVICE_NAME` | `MicroWARP` | Device name sent during MASQUE registration. |
 | `USQUE_CONFIG` | `/etc/wireguard/masque-config.json` | Persisted MASQUE identity (same volume as `wg0.conf`). |
 | `MICROWARP_TEST_MODE` | `0` | `1` skips all init (CI / dry-run). |
+| `WATCHDOG_ENABLE` | `1` | Egress IP monitor / connectivity watchdog: fetch the Cloudflare trace through the local SOCKS5 proxy, log the egress IP, and auto-restart when it cannot be obtained. `0` disables it. |
+| `WATCHDOG_INTERVAL` | `30` | Seconds between probes while healthy (egress IP obtained). |
+| `WATCHDOG_RETRY_INTERVAL` | `3` | Seconds between re-fetch attempts when the egress IP cannot be obtained (no network / tunnel down). |
+| `WATCHDOG_TIMEOUT` | `10` | Per-probe timeout in seconds. |
+| `WATCHDOG_FAIL_THRESHOLD` | `3` | Consecutive failed egress-IP probes before the proxy is terminated to trigger a container restart. |
+| `WATCHDOG_STARTUP_GRACE` | `20` | Seconds after proxy start during which failures are treated as tunnel handshake and do not count toward a restart. |
+| `WATCHDOG_TARGET` | `https://1.1.1.1/cdn-cgi/trace` | Trace URL fetched through the SOCKS5 proxy; its `ip=` line is the egress IP. |
+| `WATCHDOG_TARGET_V6` | `https://[2606:4700:4700::1111]/cdn-cgi/trace` | IPv6 trace URL fetched through SOCKS5 for the IPv6 egress IP (non-fatal when unavailable). |
 
 Example with auth + dual-stack + port hopping (WireGuard):
 
@@ -145,6 +183,21 @@ Example MASQUE (anti-block / UDP QoS):
       - SOCKS_USER=admin
       - SOCKS_PASS=123456
 ```
+
+### 🩺 Egress IP Monitor, Connectivity Watchdog & Auto-Restart
+
+MicroWARP ships with a built-in egress-IP monitor / connectivity watchdog, enabled by default. It fetches `WATCHDOG_TARGET` **through the local SOCKS5 proxy** (using `SOCKS_USER`/`SOCKS_PASS` when configured) and reads the egress IP from the Cloudflare trace (`ip=`). The egress IP is logged as soon as it is obtained — at startup, and again whenever it changes.
+
+* **Healthy:** after a successful probe it waits `WATCHDOG_INTERVAL` seconds before the next one. When `ENABLE_IPV6=1`, the IPv6 egress IP is also probed through SOCKS5 (`WATCHDOG_TARGET_V6`) and logged; an IPv6 failure is never fatal.
+* **Cannot obtain the egress IP / no network:** it re-fetches every `WATCHDOG_RETRY_INTERVAL` seconds. Until the first success, failures within the first `WATCHDOG_STARTUP_GRACE` seconds after the proxy starts are treated as tunnel handshake and never count toward a restart.
+* **Still failing:** after `WATCHDOG_FAIL_THRESHOLD` consecutive failures it terminates the proxy process. The container exits and is recreated by the Docker restart policy, which re-establishes the WireGuard/MASQUE tunnel and re-acquires the egress IP. Any successful probe resets the failure counter.
+
+For example, with the defaults: the egress IP is retried every 3 s right after startup and logged as soon as the tunnel is ready; if the network or tunnel then goes down, the watchdog re-fetches every 3 s and restarts the container after 3 consecutive failures (~9 s).
+
+#### 🛠 Requirements & notes
+
+* **Restart policy required:** keep `restart: always` (or `unless-stopped`) in Compose, or `--restart always` with `docker run`. Without a restart policy the container simply stays stopped after the watchdog fires.
+* `docker ps` also shows health via the built-in `HEALTHCHECK`, which runs the same probe (`./entrypoint.sh --healthcheck`). Set `WATCHDOG_ENABLE=0` to disable the watchdog (and the egress-IP monitor) entirely.
 
 ### 🔀 WireGuard vs MASQUE
 
@@ -241,6 +294,36 @@ docker compose up -d
 
 > **防呆默认**：示例映射仅发布到宿主机回环（`127.0.0.1:1080:1080`），代理不会暴露公网。未配置 `SOCKS_USER`/`SOCKS_PASS` 时会拒绝启动，除非显式设置 `ALLOW_NO_AUTH=1`。
 
+### ⚡ 一键安装脚本
+
+在具备 root 权限的 Linux 主机（VPS）上，进入本项目目录执行：
+
+```bash
+sudo sh install.sh
+```
+
+脚本会完成以下工作：
+
+1. 未安装 Docker 时自动安装 Docker Engine 与 Docker Compose v2（优先官方安装脚本，失败则回退到系统软件包 / 直接下载 Compose 插件）。
+2. 选择镜像来源：`install.sh` 与 `Dockerfile`、`entrypoint.sh` 位于同一目录时，默认用本地源码构建镜像（包含看门狗 / 出口 IP 监测）；否则拉取 `ghcr.io/ccbkkb/microwarp:latest`。
+3. 生成 `/opt/microwarp/docker-compose.yml` 与 `/opt/microwarp/.env`，内置 `restart: always`、`NET_ADMIN` / `SYS_MODULE`、所需 sysctl 以及默认开启的出口 IP 看门狗。
+4. 未指定 `--user`/`--pass` 或 `--no-auth` 时，自动生成 20 位随机 SOCKS5 密码（用户名 `microwarp`）；默认仅发布到 `127.0.0.1:1080`。
+5. 启动容器并等待出口 IP 获取成功，打印出口 IP、代理地址与常用管理命令。
+
+常用选项：
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `--dir DIR` | 安装目录（默认 `/opt/microwarp`） |
+| `--host ADDR` / `--port PORT` | 宿主机监听地址 / 端口（默认 `127.0.0.1` / `1080`） |
+| `--user USER` / `--pass PASS` | 显式指定 SOCKS5 用户名 / 密码 |
+| `--no-auth` | 允许无认证 SOCKS5（`ALLOW_NO_AUTH=1`，建议保持回环监听） |
+| `--protocol wireguard\|masque` | 隧道协议（默认 `wireguard`） |
+| `--image IMAGE` / `--pull` / `--build` | 使用指定镜像 / 强制拉取公开镜像 / 强制本地源码构建 |
+| `--uninstall [--purge]` | 停止并移除容器与安装目录；`--purge` 同时删除 WARP 身份数据卷 |
+
+也可通过 `MICROWARP_DIR`、`MICROWARP_HOST`、`MICROWARP_PORT`、`MICROWARP_USER`、`MICROWARP_PASS`、`MICROWARP_NO_AUTH`、`MICROWARP_PROTOCOL`、`MICROWARP_IMAGE` 环境变量传参。重复运行会复用已有的认证信息、端口、协议与 WARP 身份；修改 `/opt/microwarp/.env` 后执行 `cd /opt/microwarp && docker compose up -d` 生效。
+
 ### ⚙️ 环境变量一览
 
 | 变量 | 默认值 | 说明 |
@@ -266,6 +349,14 @@ docker compose up -d
 | `USQUE_DEVICE_NAME` | `MicroWARP` | MASQUE 注册设备名 |
 | `USQUE_CONFIG` | `/etc/wireguard/masque-config.json` | MASQUE 身份持久化路径（与 wg 共用 volume） |
 | `MICROWARP_TEST_MODE` | `0` | `1` 跳过初始化（CI） |
+| `WATCHDOG_ENABLE` | `1` | 出口 IP 监测 / 可连接性看门狗开关：经本地 SOCKS5 探测 Cloudflare trace，打印出口 IP，无法获取时自动重启；`0` 关闭 |
+| `WATCHDOG_INTERVAL` | `30` | 正常（已获取出口 IP）时的探测间隔（秒） |
+| `WATCHDOG_RETRY_INTERVAL` | `3` | 无法获取出口 IP（无网络 / 隧道断开）时的重新获取间隔（秒） |
+| `WATCHDOG_TIMEOUT` | `10` | 单次探测超时（秒） |
+| `WATCHDOG_FAIL_THRESHOLD` | `3` | 连续多少次无法获取出口 IP 后终止代理、触发容器重启 |
+| `WATCHDOG_STARTUP_GRACE` | `20` | 代理启动后的宽限秒数：期间失败视为隧道握手，不计入重启 |
+| `WATCHDOG_TARGET` | `https://1.1.1.1/cdn-cgi/trace` | 经 SOCKS5 访问的 trace 地址，其 `ip=` 行即出口 IP |
+| `WATCHDOG_TARGET_V6` | `https://[2606:4700:4700::1111]/cdn-cgi/trace` | 经 SOCKS5 访问的 IPv6 trace 地址，用于打印 IPv6 出口 IP（失败不影响 IPv4） |
 
 进阶示例（WireGuard）：
 
@@ -295,6 +386,21 @@ MASQUE 示例（抗封锁 / UDP 被 QoS）：
       - SOCKS_USER=admin
       - SOCKS_PASS=123456
 ```
+
+### 🩺 出口 IP 监测、可连接性检测与自动重启
+
+MicroWARP 内置出口 IP 监测 / 连通性看门狗，默认开启。它**通过本地 SOCKS5 代理**访问 `WATCHDOG_TARGET`（已配置 `SOCKS_USER`/`SOCKS_PASS` 时自动携带认证），并从 Cloudflare trace 的 `ip=` 行读取出口 IP。获取到出口 IP 后立即打印日志——启动时一次，之后出口 IP 变化时再次打印。
+
+* **正常**：探测成功后间隔 `WATCHDOG_INTERVAL` 秒再进行下一次探测。`ENABLE_IPV6=1` 时还会经 SOCKS5 探测并打印 IPv6 出口 IP（`WATCHDOG_TARGET_V6`），IPv6 失败不影响 IPv4 出口。
+* **无法获取出口 IP / 无网络**：每隔 `WATCHDOG_RETRY_INTERVAL` 秒重新获取。在首次成功之前，代理启动后的前 `WATCHDOG_STARTUP_GRACE` 秒内失败视为隧道握手过程，不计入重启计数。
+* **持续失败**：连续 `WATCHDOG_FAIL_THRESHOLD` 次无法获取出口 IP 后，看门狗会终止代理主进程；容器随之退出，由 Docker 重启策略重新创建容器，重新拉起 WireGuard / MASQUE 隧道并重新获取出口 IP。任意一次探测成功都会清零失败计数。
+
+按默认值：启动后每 3 秒重试一次出口 IP，隧道就绪即打印；若之后网络或隧道断开，同样每 3 秒重新获取，连续 3 次失败（约 9 秒）后触发容器重启。
+
+#### 🛠 要求与说明
+
+* **需要重启策略**：Compose 中保持 `restart: always`（或 `unless-stopped`），`docker run` 时加 `--restart always`。没有重启策略时，看门狗触发后容器只会保持停止状态。
+* `docker ps` 中的健康状态同样来自内置 `HEALTHCHECK`（执行 `./entrypoint.sh --healthcheck`，与看门狗使用同一探测逻辑）。设置 `WATCHDOG_ENABLE=0` 可完全关闭看门狗（及出口 IP 监测）。
 
 ### 🔀 WireGuard 与 MASQUE 怎么选
 
@@ -338,6 +444,7 @@ nohup gost -F=socks5://admin:123456@127.0.0.1:1080 -L=http://127.0.0.1:8081 > /d
 * **注册流程隔离**：`wgcf` 在临时目录执行，阅后即焚，避免污染工作目录。
 * **镜像依赖补齐**：`ip6tables`、`ca-certificates`、`openresolv`；基础镜像固定 `alpine:3.21`。
 * **可选 MASQUE**：镜像内置 [usque](https://github.com/Diniboy1123/usque)；`TUNNEL_PROTOCOL=masque` 走 CONNECT-IP，默认仍为内核 WireGuard。
+* **出口 IP 监测与自动重新获取**：看门狗经 SOCKS5 端到端访问 Cloudflare trace，启动后即重试直至获取到出口 IP 并打印（变化时重新打印）；无法获取 / 无网络时快速重试，连续失败达阈值自动终止进程，由 Docker 重启策略重建隧道并重新获取出口 IP；`docker ps` 同步提供健康状态。
 
 ### 🙏 致谢
 

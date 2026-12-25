@@ -259,6 +259,7 @@ jobs:
             -p 1080:1080 \
             -e TUNNEL_PROTOCOL=wireguard \
             -e ENABLE_IPV6=1 \
+            -e ALLOW_NO_AUTH=1 \
             microwarp-test:local
 
       - name: "🟢 WireGuard: 等待 SOCKS5"
@@ -330,6 +331,7 @@ jobs:
             -e USQUE_DEVICE_NAME=MicroWARP-CI \
             -e BIND_ADDR=0.0.0.0 \
             -e BIND_PORT=1080 \
+            -e ALLOW_NO_AUTH=1 \
             microwarp-test:local
 
       - name: "🟣 MASQUE: 等待 SOCKS5（须过完 register）"
@@ -386,6 +388,7 @@ jobs:
             -e MASQUE_PROXY_MODE=l4-socks \
             -e GOMEMLIMIT=256MiB \
             -e USQUE_DEVICE_NAME=MicroWARP-CI \
+            -e ALLOW_NO_AUTH=1 \
             microwarp-test:local
           wait_socks test-masque-l4 1082 1080 'usque.*l4-socks' 180
           test_socks_ipv4 1082 "MASQUE-l4" 5

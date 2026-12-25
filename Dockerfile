@@ -68,6 +68,10 @@ RUN chmod +x entrypoint.sh \
     && mkdir -p /etc/wireguard /etc/usque
 
 EXPOSE 1080/tcp
+# Connectivity probe for `docker ps` / orchestrators. Uses the same end-to-end
+# SOCKS5 trace check as the built-in watchdog (see entrypoint.sh).
+HEALTHCHECK --interval=60s --timeout=15s --start-period=120s --retries=3 \
+    CMD ["./entrypoint.sh", "--healthcheck"]
 # WireGuard profile lives under /etc/wireguard (legacy).
 # MASQUE (usque) config defaults to /etc/wireguard/masque-config.json so a
 # single named volume can persist both protocol identities.

@@ -22,9 +22,6 @@ KEEPALIVE="${KEEPALIVE:-15}"
 # Fallback when GitHub API is unavailable / rate-limited
 WGCF_FALLBACK_VER="${WGCF_FALLBACK_VER:-2.2.29}"
 CURL_TIMEOUT="${CURL_TIMEOUT:-15}"
-# Keep egress probe short so it never delays SOCKS readiness
-TRACE_TIMEOUT="${TRACE_TIMEOUT:-3}"
-TRACE_CONNECT_TIMEOUT="${TRACE_CONNECT_TIMEOUT:-2}"
 
 # Tunnel protocol: wireguard (default) | masque
 # Aliases: wg → wireguard; usque → masque
@@ -44,6 +41,20 @@ WARP_LICENSE="${WARP_LICENSE:-}"
 USQUE_DEVICE_NAME="${USQUE_DEVICE_NAME:-MicroWARP}"
 # Cap Go runtime RSS on small VPS (MASQUE path only; ignored by WireGuard path)
 GOMEMLIMIT="${GOMEMLIMIT:-512MiB}"
+
+# Egress IP monitor / connectivity watchdog: fetch the Cloudflare trace through
+# the local SOCKS5 proxy to obtain the egress IP. When it cannot be obtained
+# (no network / tunnel down) retry quickly; after repeated failures terminate
+# the proxy so the Docker restart policy (restart: always) recreates the
+# container and re-acquires the tunnel and its egress IP.
+WATCHDOG_ENABLE="${WATCHDOG_ENABLE:-1}"
+WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-30}"
+WATCHDOG_RETRY_INTERVAL="${WATCHDOG_RETRY_INTERVAL:-3}"
+WATCHDOG_TIMEOUT="${WATCHDOG_TIMEOUT:-10}"
+WATCHDOG_FAIL_THRESHOLD="${WATCHDOG_FAIL_THRESHOLD:-3}"
+WATCHDOG_STARTUP_GRACE="${WATCHDOG_STARTUP_GRACE:-20}"
+WATCHDOG_TARGET="${WATCHDOG_TARGET:-https://1.1.1.1/cdn-cgi/trace}"
+WATCHDOG_TARGET_V6="${WATCHDOG_TARGET_V6:-https://[2606:4700:4700::1111]/cdn-cgi/trace}"
 
 # ==========================================
 # Logging helpers
@@ -65,19 +76,6 @@ fi
 # ==========================================
 command_exists() {
     command -v "$1" >/dev/null 2>&1
-}
-
-# Run a command with a hard wall-clock limit when possible.
-# Usage: run_with_timeout SECONDS command [args...]
-run_with_timeout() {
-    secs="$1"
-    shift
-    if command_exists timeout; then
-        timeout "$secs" "$@" 2>/dev/null && return 0
-        timeout -t "$secs" "$@" 2>/dev/null && return 0
-        return 1
-    fi
-    "$@"
 }
 
 github_auth_header() {
@@ -205,11 +203,6 @@ check_socks_auth_policy() {
             warn "SOCKS 监听 ${LISTEN_ADDR}:${LISTEN_PORT}，请确保宿主机端口映射为 127.0.0.1:1080:1080，避免暴露公网"
             ;;
     esac
-}
-
-iface_has_global_ipv6() {
-    dev="$1"
-    ip -6 addr show dev "$dev" scope global 2>/dev/null | grep -q 'inet6 '
 }
 
 normalize_tunnel_protocol() {
@@ -454,58 +447,182 @@ install_policy_routes() {
     fi
 }
 
-# Best-effort egress IP print. Must never block SOCKS startup for long.
-# Prefer numeric Cloudflare endpoints to avoid DNS hangs on broken stacks.
-show_egress_ip() {
-    log "当前出口探测："
+# ==========================================
+# Connectivity watchdog & egress IP monitor
+# ==========================================
 
-    v4_ok=0
-    # 1.1.1.1 is numeric — no DNS required
-    if out="$(run_with_timeout "$((TRACE_TIMEOUT + 1))" \
-        curl -4 -sS --connect-timeout "$TRACE_CONNECT_TIMEOUT" -m "$TRACE_TIMEOUT" \
-        https://1.1.1.1/cdn-cgi/trace 2>/dev/null || true)"; then
-        ip_line="$(printf '%s\n' "$out" | grep '^ip=' || true)"
-        if [ -n "$ip_line" ]; then
-            log "  IPv4 ${ip_line}"
-            v4_ok=1
-        fi
-    fi
-    if [ "$v4_ok" -eq 0 ]; then
-        if out="$(run_with_timeout "$((TRACE_TIMEOUT + 1))" \
-            curl -4 -sS --connect-timeout "$TRACE_CONNECT_TIMEOUT" -m "$TRACE_TIMEOUT" \
-            https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"; then
-            ip_line="$(printf '%s\n' "$out" | grep '^ip=' || true)"
-            if [ -n "$ip_line" ]; then
-                log "  IPv4 ${ip_line}"
-                v4_ok=1
-            fi
-        fi
-    fi
-    if [ "$v4_ok" -eq 0 ]; then
-        warn "IPv4 出口探测超时（握手延迟或节点被阻断）"
-    fi
+# Host to reach the local SOCKS listener on. Wildcard bind addresses are
+# mapped to loopback; IPv6 literals are bracketed for the curl proxy URL.
+watchdog_probe_host() {
+    case "$LISTEN_ADDR" in
+        ''|0.0.0.0|'*') printf '127.0.0.1' ;;
+        ::|'[::]')      printf '[::1]' ;;
+        \[*\])          printf '%s' "$LISTEN_ADDR" ;;
+        *:*)            printf '[%s]' "$LISTEN_ADDR" ;;
+        *)              printf '%s' "$LISTEN_ADDR" ;;
+    esac
+}
 
-    if is_truthy "$ENABLE_IPV6"; then
-        if ! iface_has_global_ipv6 "$WG_IFACE"; then
-            warn "IPv6：${WG_IFACE} 无全局地址，跳过探测"
+# Sanitize a non-negative integer env var; warn and fall back to the default.
+# Usage: sanitize_uint VALUE DEFAULT MIN
+sanitize_uint() {
+    _val="$1"
+    _def="$2"
+    _min="$3"
+    case "$_val" in
+        ''|*[!0-9]*)
+            warn "看门狗: 无效的数值 '${_val}'，回退为 ${_def}"
+            printf '%s' "$_def"
+            return 0
+            ;;
+    esac
+    # Strip leading zeros so the value is treated as decimal everywhere
+    _val="$(printf '%s' "$_val" | sed 's/^0*//')"
+    [ -n "$_val" ] || _val=0
+    if [ "$_val" -lt "$_min" ]; then
+        warn "看门狗: 数值 ${_val} 低于最小值 ${_min}，回退为 ${_def}"
+        printf '%s' "$_def"
+        return 0
+    fi
+    printf '%s' "$_val"
+}
+
+# Fetch URL THROUGH the local SOCKS5 proxy (honoring SOCKS_USER/SOCKS_PASS)
+# into the global $probe_out. Returns curl's exit status. Ambient NO_PROXY
+# is ignored so it can never make curl bypass the proxy.
+socks_fetch() {
+    fetch_url="$1"
+    probe_host="$(watchdog_probe_host)"
+    probe_proxy="socks5h://${probe_host}:${LISTEN_PORT}"
+
+    unset NO_PROXY no_proxy
+
+    set -- curl -sS -m "$WATCHDOG_TIMEOUT" -x "$probe_proxy"
+    if [ -n "${SOCKS_USER:-}" ] && [ -n "${SOCKS_PASS:-}" ]; then
+        set -- "$@" -U "${SOCKS_USER}:${SOCKS_PASS}"
+    fi
+    set -- "$@" "$fetch_url"
+
+    probe_out="$("$@" 2>/dev/null)"
+}
+
+# Extract a field from the last trace response in $probe_out (e.g. ip, warp).
+trace_field() {
+    printf '%s\n' "$probe_out" | sed -n "s/^$1=//p" | head -n 1
+}
+
+# One end-to-end probe: succeeds only when the request completes within
+# WATCHDOG_TIMEOUT and the trace response carries a non-empty 'ip=' line,
+# i.e. the egress IP was actually obtained through the tunnel.
+watchdog_probe() {
+    if ! socks_fetch "$WATCHDOG_TARGET"; then
+        return 1
+    fi
+    [ -n "$(trace_field ip)" ]
+}
+
+# Best-effort IPv6 egress IP display through the same SOCKS5 proxy.
+# Failure is never fatal: IPv6 may legitimately be unavailable.
+show_ipv6_egress() {
+    if socks_fetch "$WATCHDOG_TARGET_V6"; then
+        egress_v6="$(trace_field ip)"
+        if [ -n "$egress_v6" ]; then
+            log "🌐 IPv6 出口 IP: ${egress_v6}"
             return 0
         fi
-        v6_ok=0
-        # Prefer numeric IPv6 trace endpoint when possible
-        if out="$(run_with_timeout "$((TRACE_TIMEOUT + 1))" \
-            curl -6 -sS --connect-timeout "$TRACE_CONNECT_TIMEOUT" -m "$TRACE_TIMEOUT" \
-            --resolve www.cloudflare.com:443:2606:4700::0011 \
-            https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"; then
-            ip_line="$(printf '%s\n' "$out" | grep '^ip=' || true)"
-            if [ -n "$ip_line" ]; then
-                log "  IPv6 ${ip_line}"
-                v6_ok=1
-            fi
-        fi
-        if [ "$v6_ok" -eq 0 ]; then
-            warn "IPv6 出口探测失败（隧道未就绪或目标不可达，SOCKS 仍可使用）"
-        fi
     fi
+    warn "看门狗: IPv6 出口 IP 暂不可用（不影响 IPv4 出口）"
+}
+
+# Terminate the main proxy process (it keeps the entrypoint PID after exec) so
+# Docker's restart policy recreates the container and re-acquires the tunnel
+# and its egress IP.
+restart_proxy_process() {
+    main_pid="$1"
+    kill -TERM "$main_pid" 2>/dev/null || true
+    sleep 3
+    if kill -0 "$main_pid" 2>/dev/null; then
+        kill -KILL "$main_pid" 2>/dev/null || true
+    fi
+}
+
+# Background loop. Each probe fetches the trace through the local SOCKS5 proxy
+# and reads the egress IP from it:
+#   - success: log the egress IP (first time / whenever it changes) and reset
+#     the failure counter; next probe after WATCHDOG_INTERVAL seconds.
+#   - failure (no egress IP / no network): re-fetch after
+#     WATCHDOG_RETRY_INTERVAL seconds. Until the first success, failures within
+#     WATCHDOG_STARTUP_GRACE seconds are treated as tunnel handshake and do
+#     not count toward a restart. Afterwards WATCHDOG_FAIL_THRESHOLD
+#     consecutive failures terminate the proxy so Docker restarts the
+#     container and re-acquires the tunnel and egress IP.
+watchdog_loop() {
+    main_pid="$1"
+    fail_count=0
+    ever_ok=0
+    last_ip=""
+    started_at="$(date +%s)"
+
+    log "看门狗: 已启动（目标 ${WATCHDOG_TARGET}，探测间隔 ${WATCHDOG_INTERVAL}s，失败重试 ${WATCHDOG_RETRY_INTERVAL}s，超时 ${WATCHDOG_TIMEOUT}s，连续失败 ${WATCHDOG_FAIL_THRESHOLD} 次触发重启）"
+
+    while :; do
+        if watchdog_probe; then
+            egress_ip="$(trace_field ip)"
+            warp_state="$(trace_field warp)"
+            if [ "$egress_ip" != "$last_ip" ]; then
+                if [ -n "$warp_state" ]; then
+                    log "🌐 出口 IP: ${egress_ip} (warp=${warp_state})"
+                else
+                    log "🌐 出口 IP: ${egress_ip}"
+                fi
+                if is_truthy "$ENABLE_IPV6"; then
+                    show_ipv6_egress
+                fi
+                last_ip="$egress_ip"
+            elif [ "$fail_count" -gt 0 ]; then
+                log "看门狗: 已重新获取到出口 IP: ${egress_ip}"
+            fi
+            ever_ok=1
+            fail_count=0
+            sleep "$WATCHDOG_INTERVAL"
+            continue
+        fi
+
+        # 无法获取出口 IP（无网络或隧道断开）
+        now="$(date +%s)"
+        elapsed=$((now - started_at))
+        [ "$elapsed" -ge 0 ] || elapsed=0
+        if [ "$ever_ok" -eq 0 ] && [ "$elapsed" -lt "$WATCHDOG_STARTUP_GRACE" ]; then
+            log "看门狗: 尚未获取到出口 IP（等待隧道就绪，已等待 ${elapsed}s），${WATCHDOG_RETRY_INTERVAL}s 后重新获取"
+            sleep "$WATCHDOG_RETRY_INTERVAL"
+            continue
+        fi
+
+        fail_count=$((fail_count + 1))
+        warn "看门狗: 无法获取出口 IP（无网络或隧道断开）(${fail_count}/${WATCHDOG_FAIL_THRESHOLD})，${WATCHDOG_RETRY_INTERVAL}s 后重新获取"
+        if [ "$fail_count" -ge "$WATCHDOG_FAIL_THRESHOLD" ]; then
+            warn "看门狗: 连续 ${WATCHDOG_FAIL_THRESHOLD} 次无法获取出口 IP，判定隧道不可用，正在终止主进程以触发容器自动重启并重新获取出口 IP（需 Docker restart 策略）"
+            restart_proxy_process "$main_pid"
+            exit 0
+        fi
+        sleep "$WATCHDOG_RETRY_INTERVAL"
+    done
+}
+
+maybe_start_watchdog() {
+    if ! is_truthy "$WATCHDOG_ENABLE"; then
+        log "看门狗: 已禁用 (WATCHDOG_ENABLE=${WATCHDOG_ENABLE})"
+        return 0
+    fi
+
+    WATCHDOG_INTERVAL="$(sanitize_uint "$WATCHDOG_INTERVAL" 30 1)"
+    WATCHDOG_RETRY_INTERVAL="$(sanitize_uint "$WATCHDOG_RETRY_INTERVAL" 3 1)"
+    WATCHDOG_TIMEOUT="$(sanitize_uint "$WATCHDOG_TIMEOUT" 10 1)"
+    WATCHDOG_FAIL_THRESHOLD="$(sanitize_uint "$WATCHDOG_FAIL_THRESHOLD" 3 1)"
+    WATCHDOG_STARTUP_GRACE="$(sanitize_uint "$WATCHDOG_STARTUP_GRACE" 20 0)"
+
+    # $$ is the entrypoint PID; it becomes the proxy process after exec below.
+    watchdog_loop "$$" </dev/null &
 }
 
 # ==========================================
@@ -522,6 +639,8 @@ start_socks() {
     else
         warn "无认证公开模式 (ALLOW_NO_AUTH=1)，请确保宿主机仅映射 127.0.0.1"
     fi
+
+    maybe_start_watchdog
 
     log "🚀 MicroSOCKS 监听 ${LISTEN_ADDR}:${LISTEN_PORT}"
     exec "$@"
@@ -673,6 +792,8 @@ start_masque_socks() {
         fi
     fi
 
+    maybe_start_watchdog
+
     log "🚀 usque ${proxy_mode} 监听 ${LISTEN_ADDR}:${LISTEN_PORT}"
     if is_truthy "$MASQUE_HTTP2" && [ "$proxy_mode" = "socks" ]; then
         log "   流量经 Cloudflare MASQUE (HTTP/2 TCP :443)"
@@ -700,8 +821,8 @@ run_wireguard_path() {
     bring_up_wg
     install_policy_routes
 
-    # CRITICAL: bring up SOCKS before any optional network probes.
-    show_egress_ip &
+    # start_socks also launches the background watchdog, which obtains the
+    # egress IP through SOCKS5 and re-acquires (restarts) when it is lost.
     start_socks
 }
 
@@ -721,6 +842,23 @@ run_masque_path() {
 # Main
 # ==========================================
 main() {
+    # Internal subcommand used by the Docker HEALTHCHECK: probe through the
+    # local SOCKS5 proxy using the container's runtime environment.
+    case "${1:-}" in
+        --healthcheck)
+            # Watchdog disabled: no probe, report healthy so `docker ps` does
+            # not show a misleading 'unhealthy' state.
+            if ! is_truthy "$WATCHDOG_ENABLE"; then
+                exit 0
+            fi
+            WATCHDOG_TIMEOUT="$(sanitize_uint "$WATCHDOG_TIMEOUT" 10 1)"
+            if watchdog_probe; then
+                exit 0
+            fi
+            exit 1
+            ;;
+    esac
+
     # Fail-fast: block unsafe auth configs before any registration / network I/O.
     check_socks_auth_policy
 

@@ -97,19 +97,71 @@ docker compose up -d
 
 ### ⚡ One-Click Installer
 
-On a Linux host (VPS) with root access, run the installer from a checkout of this repository:
+Run on a Linux server (Ubuntu / Debian / CentOS / Alpine, etc.). `install.sh` installs Docker and Compose v2 automatically when missing, and configures `restart: always` + the egress-IP watchdog.
+
+#### 1. One-line install (recommended — builds from this repo, includes the watchdog)
 
 ```bash
+curl -fsSL https://codeload.github.com/kaydencevioletvz39-cmd/MicroWARP/tar.gz/refs/heads/main | tar -xz -C /tmp && sudo sh /tmp/MicroWARP-main/install.sh
+```
+
+Or with `git`:
+
+```bash
+git clone https://github.com/kaydencevioletvz39-cmd/MicroWARP.git
+cd MicroWARP
 sudo sh install.sh
 ```
 
-What it does:
+#### 2. Install with custom options
 
-1. Installs Docker Engine and Docker Compose v2 when missing (official script first, distro packages / Compose plugin download as fallback).
-2. Chooses the image source: when `install.sh` sits next to `Dockerfile` and `entrypoint.sh` it builds the image locally from these sources (including the watchdog / egress-IP monitor); otherwise it pulls `ghcr.io/ccbkkb/microwarp:latest`.
-3. Writes `/opt/microwarp/docker-compose.yml` and `/opt/microwarp/.env` with `restart: always`, `NET_ADMIN` / `SYS_MODULE`, the sysctls, and the egress-IP watchdog enabled.
-4. Generates a random 20-character SOCKS5 password (user `microwarp`) unless `--user`/`--pass` or `--no-auth` is given, and publishes the proxy on `127.0.0.1:1080` by default.
-5. Starts the container and waits until the egress IP has been obtained and logged (`docker logs microwarp`).
+Examples below assume the archive was extracted to `/tmp/MicroWARP-main` (or run `./install.sh` inside a `git clone` checkout):
+
+```bash
+# Custom port + credentials
+curl -fsSL https://codeload.github.com/kaydencevioletvz39-cmd/MicroWARP/tar.gz/refs/heads/main | tar -xz -C /tmp \
+  && sudo sh /tmp/MicroWARP-main/install.sh --port 1081 --user admin --pass 'MyStrongPass-123'
+
+# MASQUE protocol (recommended when WireGuard UDP is QoS'd / blocked or on LXC/OpenVZ)
+sudo sh /tmp/MicroWARP-main/install.sh --protocol masque
+
+# Unauthenticated proxy (keep loopback binding; never expose an open proxy)
+sudo sh /tmp/MicroWARP-main/install.sh --no-auth
+
+# Expose on all interfaces with authentication (firewall/security group port must be open)
+sudo sh /tmp/MicroWARP-main/install.sh --host 0.0.0.0 --port 1080 --user admin --pass 'MyStrongPass-123'
+
+# Use a specific prebuilt image instead of local source build
+sudo sh /tmp/MicroWARP-main/install.sh --image ghcr.io/kaydencevioletvz39-cmd/microwarp:latest
+```
+
+If you pipe the raw script via curl, pass arguments after `sudo sh -s --` (note: without local sources next to `install.sh`, the default mode pulls an image — specify `--image` explicitly):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kaydencevioletvz39-cmd/MicroWARP/main/install.sh | sudo sh -s -- --port 1081 --user admin --pass 'MyStrongPass-123'
+```
+
+> Without local `Dockerfile` / `entrypoint.sh` next to `install.sh` (e.g. piping the raw script via `curl ... | sudo sh`), the installer defaults to pulling `ghcr.io/ccbkkb/microwarp:latest` (upstream image, without the custom watchdog) unless you pass `--image` or download the repo archive as shown above.
+
+#### 3. Verify it is working
+
+```bash
+# Check container status (should become healthy)
+docker ps --filter name=microwarp
+
+# View egress IP and watchdog logs
+docker logs microwarp 2>&1 | grep -E '出口 IP|看门狗'
+
+# Test SOCKS5 proxy end-to-end (replace user / password / port)
+curl -x socks5h://admin:MyStrongPass-123@127.0.0.1:1081 https://1.1.1.1/cdn-cgi/trace
+```
+
+You should see `warp=on` and a Cloudflare egress `ip=` that is not your server's real IP. The default mapping binds only to `127.0.0.1` on the host; use an SSH tunnel (`ssh -L 1080:127.0.0.1:1080 root@SERVER_IP`) when connecting from your own computer.
+
+#### 4. Change settings & uninstall
+
+* Configuration lives in `/opt/microwarp/.env` and `/opt/microwarp/docker-compose.yml`. After editing, run `cd /opt/microwarp && docker compose up -d`. Re-running the installer reuses existing credentials, port and protocol.
+* Uninstall (keep WARP identity volume): `sudo sh /tmp/MicroWARP-main/install.sh --dir /opt/microwarp --uninstall`. Add `--purge` to also delete the saved WARP account volume.
 
 Options:
 
@@ -296,21 +348,110 @@ docker compose up -d
 
 ### ⚡ 一键安装脚本
 
-在具备 root 权限的 Linux 主机（VPS）上，进入本项目目录执行：
+在 Linux 服务器（Ubuntu / Debian / CentOS / Alpine 等）上执行即可。`install.sh` 会自动完成：
+
+1. 未安装 Docker 时自动安装 Docker Engine 与 Docker Compose v2（官方脚本优先，系统软件包 / Compose 插件下载兜底）。
+2. 本地有源码（`Dockerfile` + `entrypoint.sh`）时默认本地构建镜像，包含本项目新增的**出口 IP 监测与自动重启看门狗**；生成 `restart: always` 与全套 `WATCHDOG_*` 配置。
+3. 生成 `/opt/microwarp/docker-compose.yml` 与 `/opt/microwarp/.env`；默认用户名为 `microwarp`，未指定 `--pass` 时自动生成 20 位随机密码，默认仅监听 `127.0.0.1:1080`。
+4. 启动容器并等待出口 IP 获取成功，自动打印出口 IP 与常用管理命令。
+
+#### 一、一行命令安装（推荐，源码构建含看门狗）
+
+直接复制下面这条命令在服务器上执行（自动下载本仓库源码并本地构建，无需手动 git clone）：
 
 ```bash
+curl -fsSL https://codeload.github.com/kaydencevioletvz39-cmd/MicroWARP/tar.gz/refs/heads/main | tar -xz -C /tmp && sudo sh /tmp/MicroWARP-main/install.sh
+```
+
+如果服务器没有 `curl`，也可以用 `wget`：
+
+```bash
+wget -qO- https://codeload.github.com/kaydencevioletvz39-cmd/MicroWARP/tar.gz/refs/heads/main | tar -xz -C /tmp && sudo sh /tmp/MicroWARP-main/install.sh
+```
+
+或者用 `git clone` 安装（同样默认本地源码构建）：
+
+```bash
+git clone https://github.com/kaydencevioletvz39-cmd/MicroWARP.git
+cd MicroWARP
 sudo sh install.sh
 ```
 
-脚本会完成以下工作：
+> 说明：如果你只是单独下载 `install.sh`（或 `curl ... install.sh | sudo sh`）而没有同目录的 `Dockerfile`、`entrypoint.sh`，脚本默认会拉取上游公开镜像 `ghcr.io/ccbkkb/microwarp:latest`（不含本仓库定制的看门狗逻辑）。需要定制功能时，请用上面的一行命令或 `git clone` 方式，或显式加 `--image` 指定自己构建的镜像。
 
-1. 未安装 Docker 时自动安装 Docker Engine 与 Docker Compose v2（优先官方安装脚本，失败则回退到系统软件包 / 直接下载 Compose 插件）。
-2. 选择镜像来源：`install.sh` 与 `Dockerfile`、`entrypoint.sh` 位于同一目录时，默认用本地源码构建镜像（包含看门狗 / 出口 IP 监测）；否则拉取 `ghcr.io/ccbkkb/microwarp:latest`。
-3. 生成 `/opt/microwarp/docker-compose.yml` 与 `/opt/microwarp/.env`，内置 `restart: always`、`NET_ADMIN` / `SYS_MODULE`、所需 sysctl 以及默认开启的出口 IP 看门狗。
-4. 未指定 `--user`/`--pass` 或 `--no-auth` 时，自动生成 20 位随机 SOCKS5 密码（用户名 `microwarp`）；默认仅发布到 `127.0.0.1:1080`。
-5. 启动容器并等待出口 IP 获取成功，打印出口 IP、代理地址与常用管理命令。
+#### 二、带参数安装（按需选配）
 
-常用选项：
+下面示例假设源码已解压到 `/tmp/MicroWARP-main`（也可在 `git clone` 的项目目录里直接运行 `./install.sh`）：
+
+```bash
+# 1. 自定义端口 + 指定账号密码
+sudo sh /tmp/MicroWARP-main/install.sh --port 1081 --user admin --pass 'MyStrongPass-123'
+
+# 2. MASQUE 协议（UDP 2408/4500 被运营商限速/封锁，或 LXC/OpenVZ 无内核 WireGuard 时推荐）
+sudo sh /tmp/MicroWARP-main/install.sh --protocol masque
+
+# 3. 无认证模式（必须保持 127.0.0.1 回环监听，禁止无认证直接暴露公网）
+sudo sh /tmp/MicroWARP-main/install.sh --no-auth
+
+# 4. 对外开放代理（需带认证，并放行防火墙 / 云安全组端口）
+sudo sh /tmp/MicroWARP-main/install.sh --host 0.0.0.0 --port 1080 --user admin --pass 'MyStrongPass-123'
+
+# 5. 指定自己的镜像（例如本仓库 Release 构建出的 GHCR 镜像），跳过本地编译
+sudo sh /tmp/MicroWARP-main/install.sh --image ghcr.io/kaydencevioletvz39-cmd/microwarp:latest
+```
+
+如果你是通过管道执行脚本（`curl ... | sudo sh`），传参时要写成 `sudo sh -s -- 参数` 的形式，例如：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kaydencevioletvz39-cmd/MicroWARP/main/install.sh | sudo sh -s -- --port 1081 --user admin --pass 'MyStrongPass-123'
+```
+
+#### 三、安装后验证
+
+```bash
+# 1. 查看容器状态（healthy 表示健康检查通过）
+docker ps --filter name=microwarp
+
+# 2. 查看出口 IP 与看门狗日志
+docker logs microwarp 2>&1 | grep -E '出口 IP|看门狗'
+
+# 3. 测试 SOCKS5 代理连通性与出口 IP（按实际账号、密码、端口替换）
+curl -x socks5h://admin:MyStrongPass-123@127.0.0.1:1081 https://1.1.1.1/cdn-cgi/trace
+```
+
+正常输出中应看到 `warp=on` 和 Cloudflare 分配的 `ip=`（不再是你 VPS 的真实 IP）。默认只监听宿主机 `127.0.0.1`，如需在自己电脑上使用，建议走 SSH 隧道转发：
+
+```bash
+ssh -L 1080:127.0.0.1:1080 root@你的服务器IP
+# 然后在本地让浏览器/软件使用 socks5://127.0.0.1:1080
+```
+
+#### 四、修改配置与卸载
+
+* **修改配置**：编辑 `/opt/microwarp/.env`（账号、密码、端口、协议），保存后执行：
+
+  ```bash
+  cd /opt/microwarp && docker compose up -d
+  ```
+
+  重复运行 `install.sh` 会保留原有账号密码、端口、协议和已注册的 WARP 身份。
+* **查看实时日志 / 重启 / 停止**：
+
+  ```bash
+  docker logs -f microwarp                 # 实时日志
+  cd /opt/microwarp && docker compose restart   # 重启
+  cd /opt/microwarp && docker compose down      # 停止
+  ```
+
+* **卸载（保留 WARP 身份数据卷，方便下次重装复用）**：
+
+  ```bash
+  sudo sh /tmp/MicroWARP-main/install.sh --dir /opt/microwarp --uninstall
+  ```
+
+* **彻底卸载（连 WARP 身份数据卷一起删除）**：在上面的命令末尾再加 `--purge`。
+
+#### 常用选项一览
 
 | 选项 | 说明 |
 | :--- | :--- |
@@ -323,6 +464,12 @@ sudo sh install.sh
 | `--uninstall [--purge]` | 停止并移除容器与安装目录；`--purge` 同时删除 WARP 身份数据卷 |
 
 也可通过 `MICROWARP_DIR`、`MICROWARP_HOST`、`MICROWARP_PORT`、`MICROWARP_USER`、`MICROWARP_PASS`、`MICROWARP_NO_AUTH`、`MICROWARP_PROTOCOL`、`MICROWARP_IMAGE` 环境变量传参。重复运行会复用已有的认证信息、端口、协议与 WARP 身份；修改 `/opt/microwarp/.env` 后执行 `cd /opt/microwarp && docker compose up -d` 生效。
+
+#### 常见问题
+
+* **非 root 登录**：命令前加 `sudo`；纯 root 用户可直接执行。
+* **提示 `wg-quick up wg0 失败`**：多见于 LXC / OpenVZ 容器型 VPS 不支持内核 WireGuard，改用 `sudo sh install.sh --protocol masque` 即可。
+* **看门狗重启后还是连不上**：`docker logs microwarp` 查看出口探测是否成功；若所在机房对 UDP 限制严重，改用 `--protocol masque`。
 
 ### ⚙️ 环境变量一览
 
